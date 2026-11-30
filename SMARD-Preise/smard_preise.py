@@ -13,10 +13,12 @@ Viertelstunden ab Montag 0 Uhr UTC); der Index liefert die Start-Timestamps der
 Blöcke, die Zeitreihe liefert series: [[ms, wert], ...] mit null für noch nicht
 veröffentlichte Werte. Lizenz der Daten: CC BY 4.0 (Bundesnetzagentur).
 
-Aufruf: smard_preise.py [--start JJJJ-MM-TT] [--end JJJJ-MM-TT] [--region DE-LU] [--out DATEI].
+Aufruf: smard_preise.py [--start JJJJ-MM-TT] [--end JJJJ-MM-TT] [--region DE-LU] [--format csv|json] [--out DATEI].
 Beide Daten liegen in Europe/Berlin, das Ende ist einschließlich.
-Standard: vor 6 Tagen bis heute, Datei data/grosshandelspreis-15min.csv.
-Spalten: Start, Ende (Europe/Berlin), Preis_EUR_MWh.
+Standard: vor 6 Tagen bis heute, csv in data/grosshandelspreis-15min.csv.
+CSV-Spalten: Start, Ende (Europe/Berlin), Preis_EUR_MWh.
+--format json schreibt ein JSON-Array [{"Start": ..., "Ende": ..., "Preis_EUR_MWh": 164.69}, ...]
+mit dem Preis als Zahl, Standarddatei data/grosshandelspreis-15min.json.
 
 Hinweis: seit dem 01.10.2025 sind es echte Viertelstundenpreise, davor steht in
 dieser Reihe der jeweilige Stundenpreis viermal hintereinander.
@@ -39,6 +41,8 @@ BERLIN = ZoneInfo("Europe/Berlin")
 ROOT = Path(__file__).resolve().parent
 OUT_DIR = ROOT / "data"
 CSV_PATH = OUT_DIR / "grosshandelspreis-15min.csv"
+JSON_PATH = OUT_DIR / "grosshandelspreis-15min.json"
+FORMATS = ("csv", "json")
 
 BASE_URL = "https://www.smard.de/app/chart_data"
 FILTER_PREIS = 4169
@@ -184,26 +188,36 @@ def interval_labels(start_ms: int) -> tuple[str, str]:
     return start.strftime(pattern), end.strftime(pattern)
 
 
-def price_rows(
+def price_records(
     points: dict[int, float], start_ms: int, end_ms: int
-) -> list[dict[str, str]]:
-    rows = []
+) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
     for ms in sorted(points):
         if not start_ms <= ms < end_ms:
             continue
         label_start, label_end = interval_labels(ms)
-        rows.append(
-            {"Start": label_start, "Ende": label_end, "Preis_EUR_MWh": format_price(points[ms])}
-        )
-    return rows
+        records.append({"Start": label_start, "Ende": label_end, "Preis_EUR_MWh": points[ms]})
+    return records
 
 
-def write_csv(rows: list[dict[str, str]], path: Path = CSV_PATH) -> None:
+def write_csv(records: list[dict[str, object]], path: Path = CSV_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=COLUMNS)
         writer.writeheader()
-        writer.writerows(rows)
+        for record in records:
+            row = dict(record)
+            row["Preis_EUR_MWh"] = format_price(float(record["Preis_EUR_MWh"]))
+            writer.writerow(row)
+
+
+def write_json(records: list[dict[str, object]], path: Path = JSON_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(records, indent=2, ensure_ascii=False) + "\n")
+
+
+def default_out_path(fmt: str) -> Path:
+    return JSON_PATH if fmt == "json" else CSV_PATH
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -224,9 +238,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Marktgebiet/Region, Standard: {REGION_DEFAULT} (z. B. auch DE)",
     )
     parser.add_argument(
+        "--format",
+        choices=FORMATS,
+        default="csv",
+        help="Ausgabeformat, Standard: csv",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
-        help=f"Ausgabedatei, Standard: {CSV_PATH}",
+        help=f"Ausgabedatei, Standard: {CSV_PATH} bzw. {JSON_PATH}",
     )
     return parser.parse_args(argv)
 
@@ -241,14 +261,17 @@ def run(argv: list[str] | None = None, fetcher: Callable[[str], dict] | None = N
             f"Start {interval_labels(start_ms)[0]} liegt nicht vor dem Ende {interval_labels(end_ms)[0]}."
         )
     points = collect(fetch, args.region, start_ms, end_ms, gap=gap)
-    rows = price_rows(points, start_ms, end_ms)
-    out = args.out or CSV_PATH
-    write_csv(rows, out)
+    records = price_records(points, start_ms, end_ms)
+    out = args.out or default_out_path(args.format)
+    if args.format == "json":
+        write_json(records, out)
+    else:
+        write_csv(records, out)
     log(
-        f"{len(rows)} Viertelstunden von {interval_labels(start_ms)[0]} "
-        f"bis {interval_labels(end_ms)[0]} (exkl.) nach {out}"
+        f"{len(records)} Viertelstunden von {interval_labels(start_ms)[0]} "
+        f"bis {interval_labels(end_ms)[0]} (exkl.) nach {out} ({args.format})"
     )
-    if not rows:
+    if not records:
         log("Hinweis: keine veröffentlichten Werte im Zeitraum (z. B. nur Zukunft).")
     return 0
 

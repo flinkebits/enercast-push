@@ -1,6 +1,7 @@
-"""Fenster, Blöcke, Parsing und CSV ohne Netz."""
+"""Fenster, Blöcke, Parsing und CSV/JSON ohne Netz."""
 
 import csv
+import json
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from smard_preise import (
     BERLIN,
     COLUMNS,
+    CSV_PATH,
     FILTER_PREIS,
+    JSON_PATH,
     QUARTER_MS,
     REGION_DEFAULT,
     WEEK_MS,
@@ -20,14 +23,17 @@ from smard_preise import (
     chunks_for_range,
     day_end_ms,
     day_start_ms,
+    default_out_path,
     format_price,
     index_url,
     interval_labels,
     parse_index,
     parse_series,
-    price_rows,
+    price_records,
     run,
     series_url,
+    write_csv,
+    write_json,
 )
 
 MONDAY = int(datetime(2026, 1, 5, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
@@ -125,8 +131,8 @@ class IntervalLabelsTest(unittest.TestCase):
         )
 
 
-class PriceRowsTest(unittest.TestCase):
-    def test_rows_sorted_filtered_and_formatted(self):
+class PriceRecordsTest(unittest.TestCase):
+    def test_records_sorted_filtered_price_as_number(self):
         start = day_start_ms("2026-01-05")
         end = day_end_ms("2026-01-05")
         points = {
@@ -136,11 +142,34 @@ class PriceRowsTest(unittest.TestCase):
             end: 999.0,
             start - QUARTER_MS: 888.0,
         }
-        rows = price_rows(points, start, end)
-        self.assertEqual([row["Preis_EUR_MWh"] for row in rows], ["50", "50.5", "-1.25"])
-        self.assertEqual(rows[0]["Start"], "2026-01-05 01:00:00")
-        self.assertEqual(rows[0]["Ende"], "2026-01-05 01:15:00")
-        self.assertEqual(list(rows[0].keys()), list(COLUMNS))
+        records = price_records(points, start, end)
+        self.assertEqual([r["Preis_EUR_MWh"] for r in records], [50.0, 50.5, -1.25])
+        self.assertEqual(records[0]["Start"], "2026-01-05 01:00:00")
+        self.assertEqual(records[0]["Ende"], "2026-01-05 01:15:00")
+        self.assertEqual(list(records[0].keys()), list(COLUMNS))
+
+
+class WriteTest(unittest.TestCase):
+    def test_default_out_path(self):
+        self.assertEqual(default_out_path("csv"), CSV_PATH)
+        self.assertEqual(default_out_path("json"), JSON_PATH)
+
+    def test_write_json_keeps_price_as_number(self):
+        records = [{"Start": "2026-01-05 01:00:00", "Ende": "2026-01-05 01:15:00", "Preis_EUR_MWh": 50.0}]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "p.json"
+            write_json(records, out)
+            loaded = json.loads(out.read_text())
+        self.assertEqual(loaded, records)
+        self.assertIsInstance(loaded[0]["Preis_EUR_MWh"], float)
+
+    def test_write_csv_formats_price(self):
+        records = [{"Start": "s", "Ende": "e", "Preis_EUR_MWh": 50.0}]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "p.csv"
+            write_csv(records, out)
+            lines = out.read_text().splitlines()
+        self.assertEqual(lines, ["Start,Ende,Preis_EUR_MWh", "s,e,50"])
 
 
 class RunEndToEndTest(unittest.TestCase):
@@ -165,6 +194,33 @@ class RunEndToEndTest(unittest.TestCase):
         self.assertEqual(rows[0], {"Start": "2026-01-05 01:00:00", "Ende": "2026-01-05 01:15:00", "Preis_EUR_MWh": "50"})
         self.assertEqual(len(rows), 23)
         self.assertEqual(rows[-1]["Start"], "2026-01-05 23:00:00")
+
+    def test_run_json_format(self):
+        monday = int(datetime(2026, 1, 5, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        series = [[monday + h * 3600 * 1000, 50.0 + h] for h in range(24)]
+        series.append([monday + 24 * 3600 * 1000, None])
+
+        def fake_fetch(url):
+            if url == index_url():
+                return {"timestamps": [monday, monday + WEEK_MS]}
+            if url == series_url(REGION_DEFAULT, monday):
+                return {"meta_data": {"version": 1}, "series": series}
+            raise AssertionError(f"unerwartete URL: {url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "preise.json"
+            rc = run(
+                ["--start", "2026-01-05", "--end", "2026-01-05", "--format", "json", "--out", str(out)],
+                fetcher=fake_fetch,
+                gap=0,
+            )
+            self.assertEqual(rc, 0)
+            records = json.loads(out.read_text())
+        self.assertEqual(len(records), 23)
+        self.assertEqual(
+            records[0],
+            {"Start": "2026-01-05 01:00:00", "Ende": "2026-01-05 01:15:00", "Preis_EUR_MWh": 50.0},
+        )
 
     def test_run_skips_404_chunk(self):
         monday = int(datetime(2026, 1, 5, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
